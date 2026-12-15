@@ -1,10 +1,26 @@
 
---// ORE TRACKER
---// Automatic re-execution after rejoining
---// Right Shift = Toggle UI
---// Vibecoded
+--[[
+    ORE TRACKER
+    Craftwars: New Dawn
 
---// Services
+    Features:
+    - Normal Mines + Advanced Mines tracking
+    - Advanced Mines Medium location support
+    - Combined ore list
+    - Selectable ore filters
+    - Selected ores sorted to the top
+    - Incremental UI updates
+    - Teleport buttons
+    - Spawn notifications (5 seconds)
+    - Right Shift UI toggle
+    - Rejoin with executor auto-execution
+]]
+
+
+-- Vibecoded
+
+-- SERVICES
+
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TeleportService = game:GetService("TeleportService")
@@ -12,12 +28,10 @@ local SoundService = game:GetService("SoundService")
 
 local player = Players.LocalPlayer
 
---// GitHub raw script URL
---// Keep this repository public so the script can be fetched.
+-- CONFIGURATION
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/loitrr/Ore-Locator-Craftwars-NewDawn/refs/heads/main/Script"
-
---// Configuration
+local SCRIPT_URL =
+    "https://raw.githubusercontent.com/loitrr/Ore-Locator-Craftwars-NewDawn/refs/heads/main/Script"
 
 local ORE_TYPES = {
     "Iron Ore",
@@ -37,17 +51,18 @@ local ORE_TYPES = {
     "Aurenite"
 }
 
+local NORMAL_FLOORS = {
+    "Floor1",
+    "Floor2"
+}
+
 local ADVANCED_LOCATIONS = {
     "Giant",
     "Extra",
     "Big",
+    "Medium",
     "Small",
     "Hallway"
-}
-
-local NORMAL_FLOORS = {
-    "Floor1",
-    "Floor2"
 }
 
 local MINE_PATHS = {
@@ -61,22 +76,63 @@ local MINE_PATHS = {
     }
 }
 
---// State
+-- STATE
 
 local ores = {}
 local rows = {}
+local attachedFolders = {}
 local selected = {}
 
-local knownFolders = {}
-local folderConnections = {}
-local folderByMine = {}
-
 local sortQueued = false
-local notificationId = 0
 local rejoinInProgress = false
+local notificationVersion = 0
 
---// Ore parser
---// Exact instance naming patterns retained.
+-- CLEAN UP PREVIOUS UI
+
+local CoreGui = game:GetService("CoreGui")
+
+local previousGui = CoreGui:FindFirstChild("OreTracker")
+if previousGui then
+    previousGui:Destroy()
+end
+
+local previousPlayerGui = player:FindFirstChildOfClass("PlayerGui")
+if previousPlayerGui then
+    local oldGui = previousPlayerGui:FindFirstChild("OreTracker")
+    if oldGui then
+        oldGui:Destroy()
+    end
+end
+
+-- HELPERS
+
+local function create(className, properties, parent)
+    local object = Instance.new(className)
+
+    for property, value in pairs(properties or {}) do
+        object[property] = value
+    end
+
+    object.Parent = parent
+    return object
+end
+
+local function addCorner(parent, radius)
+    create("UICorner", {
+        CornerRadius = UDim.new(0, radius or 6)
+    }, parent)
+end
+
+local function addStroke(parent, color, transparency)
+    create("UIStroke", {
+        Color = color or Color3.fromRGB(75, 75, 90),
+        Transparency = transparency or 0,
+        Thickness = 1
+    }, parent)
+end
+
+-- ORIGINAL ORE PARSER
+-- Kept unchanged, with Medium supported through ADVANCED_LOCATIONS.
 
 local function parseOre(instanceName, mine)
     local ore, location, number
@@ -110,112 +166,569 @@ local function parseOre(instanceName, mine)
     return ore, location, spawnNumber
 end
 
---// Teleport to ore
+-- GUI
+
+local gui = create("ScreenGui", {
+    Name = "OreTracker",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+}, nil)
+
+local guiParent
+local success = pcall(function()
+    guiParent = CoreGui
+    gui.Parent = guiParent
+end)
+
+if not success then
+    guiParent = player:WaitForChild("PlayerGui")
+    gui.Parent = guiParent
+end
+
+local main = create("Frame", {
+    Name = "Main",
+    Size = UDim2.fromOffset(420, 550),
+    Position = UDim2.new(0, 18, 0.5, -275),
+    BackgroundColor3 = Color3.fromRGB(19, 19, 25),
+    BorderSizePixel = 0
+}, gui)
+
+addCorner(main, 9)
+addStroke(main, Color3.fromRGB(65, 65, 82), 0.1)
+
+-- HEADER
+
+local header = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 43),
+    BackgroundColor3 = Color3.fromRGB(27, 27, 35),
+    BorderSizePixel = 0
+}, main)
+
+addCorner(header, 9)
+
+create("TextLabel", {
+    Size = UDim2.new(1, -130, 1, 0),
+    Position = UDim2.fromOffset(14, 0),
+    BackgroundTransparency = 1,
+    Text = "Ores",
+    TextColor3 = Color3.fromRGB(245, 245, 250),
+    TextSize = 18,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, header)
+
+local rejoinButton = create("TextButton", {
+    Size = UDim2.fromOffset(86, 27),
+    Position = UDim2.new(1, -99, 0.5, -13),
+    BackgroundColor3 = Color3.fromRGB(48, 48, 62),
+    Text = "REJOIN",
+    TextColor3 = Color3.fromRGB(235, 235, 245),
+    TextSize = 10,
+    Font = Enum.Font.GothamBold,
+    BorderSizePixel = 0,
+    AutoButtonColor = true
+}, header)
+
+addCorner(rejoinButton, 5)
+
+-- NOTIFICATION
+
+local notification = create("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.fromOffset(10, 49),
+    BackgroundColor3 = Color3.fromRGB(40, 40, 53),
+    BackgroundTransparency = 1,
+    Text = "",
+    TextColor3 = Color3.fromRGB(220, 220, 235),
+    TextSize = 11,
+    Font = Enum.Font.GothamMedium,
+    TextTransparency = 1,
+    BorderSizePixel = 0,
+    Visible = false
+}, main)
+
+addCorner(notification, 5)
+
+local notificationSound = create("Sound", {
+    Name = "OreSpawnNotification",
+    SoundId = "rbxassetid://131661992591924",
+    Volume = 0.8
+}, SoundService)
+
+local function showNotification(oreName, mine, location)
+    notificationVersion += 1
+    local currentVersion = notificationVersion
+
+    notification.Text =
+        "NEW ORE: " .. oreName .. "  |  " .. mine .. " - " .. location
+
+    notification.Visible = true
+    notification.BackgroundTransparency = 0
+    notification.TextTransparency = 0
+
+    pcall(function()
+        notificationSound:Play()
+    end)
+
+    task.delay(5, function()
+        if notificationVersion ~= currentVersion then
+            return
+        end
+
+        notification.BackgroundTransparency = 1
+        notification.TextTransparency = 1
+        notification.Visible = false
+    end)
+end
+
+-- FILTER AREA
+
+local filterTitle = create("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 19),
+    Position = UDim2.fromOffset(10, 84),
+    BackgroundTransparency = 1,
+    Text = "ORE FILTERS",
+    TextColor3 = Color3.fromRGB(155, 155, 175),
+    TextSize = 10,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, main)
+
+local filterScroll = create("ScrollingFrame", {
+    Size = UDim2.new(1, -20, 0, 112),
+    Position = UDim2.fromOffset(10, 106),
+    BackgroundColor3 = Color3.fromRGB(25, 25, 33),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = Color3.fromRGB(110, 110, 140),
+    CanvasSize = UDim2.fromOffset(0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y
+}, main)
+
+addCorner(filterScroll, 6)
+
+local filterGrid = create("UIGridLayout", {
+    CellSize = UDim2.new(1/3, -5, 0, 25),
+    CellPadding = UDim2.fromOffset(5, 5),
+    SortOrder = Enum.SortOrder.LayoutOrder
+}, filterScroll)
+
+local filterPadding = create("UIPadding", {
+    PaddingTop = UDim.new(0, 7),
+    PaddingBottom = UDim.new(0, 7),
+    PaddingLeft = UDim.new(0, 7),
+    PaddingRight = UDim.new(0, 7)
+}, filterScroll)
+
+local filterButtons = {}
+
+-- ORE LIST HEADER
+
+local count = create("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 22),
+    Position = UDim2.fromOffset(10, 226),
+    BackgroundTransparency = 1,
+    Text = "DETECTED ORES (0)",
+    TextColor3 = Color3.fromRGB(155, 155, 175),
+    TextSize = 10,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, main)
+
+-- ORE LIST
+
+local oreScroll = create("ScrollingFrame", {
+    Size = UDim2.new(1, -20, 1, -263),
+    Position = UDim2.fromOffset(10, 251),
+    BackgroundColor3 = Color3.fromRGB(24, 24, 32),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = Color3.fromRGB(105, 105, 135),
+    CanvasSize = UDim2.fromOffset(0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y
+}, main)
+
+addCorner(oreScroll, 6)
+
+local listLayout = create("UIListLayout", {
+    Padding = UDim.new(0, 5),
+    SortOrder = Enum.SortOrder.LayoutOrder
+}, oreScroll)
+
+create("UIPadding", {
+    PaddingTop = UDim.new(0, 7),
+    PaddingBottom = UDim.new(0, 7),
+    PaddingLeft = UDim.new(0, 7),
+    PaddingRight = UDim.new(0, 7)
+}, oreScroll)
+
+-- FILTER BUTTONS
+
+local function updateFilterButtons()
+    for oreName, button in pairs(filterButtons) do
+        local isSelected = selected[oreName] == true
+
+        button.BackgroundColor3 = isSelected
+            and Color3.fromRGB(88, 65, 145)
+            or Color3.fromRGB(42, 42, 54)
+
+        button.TextColor3 = isSelected
+            and Color3.fromRGB(255, 255, 255)
+            or Color3.fromRGB(190, 190, 205)
+    end
+end
+
+-- SORTING
+
+local function sortRows()
+    local entries = {}
+
+    for instance, data in pairs(ores) do
+        if rows[instance] and instance:IsDescendantOf(workspace) then
+            table.insert(entries, {
+                instance = instance,
+                data = data,
+                priority = selected[data.name] and 0 or 1
+            })
+        end
+    end
+
+    table.sort(entries, function(a, b)
+        if a.priority ~= b.priority then
+            return a.priority < b.priority
+        end
+
+        if a.data.name ~= b.data.name then
+            return a.data.name < b.data.name
+        end
+
+        if a.data.mine ~= b.data.mine then
+            return a.data.mine < b.data.mine
+        end
+
+        return a.data.location < b.data.location
+    end)
+
+    for index, entry in ipairs(entries) do
+        local row = rows[entry.instance]
+
+        if row then
+            row.frame.LayoutOrder = index
+        end
+    end
+
+    count.Text = "DETECTED ORES (" .. #entries .. ")"
+end
+
+local function queueSort()
+    if sortQueued then
+        return
+    end
+
+    sortQueued = true
+
+    task.defer(function()
+        sortQueued = false
+
+        if gui.Parent then
+            sortRows()
+        end
+    end)
+end
+
+-- TELEPORT
+
+local function getTeleportPart(instance)
+    if instance:IsA("BasePart") then
+        return instance
+    end
+
+    if instance:IsA("Model") then
+        return instance.PrimaryPart
+            or instance:FindFirstChildWhichIsA("BasePart", true)
+    end
+
+    return instance:FindFirstChildWhichIsA("BasePart", true)
+end
 
 local function teleportToOre(instance)
     if not instance or not instance:IsDescendantOf(workspace) then
         return
     end
 
-    local character = player.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local part = getTeleportPart(instance)
 
+    if not part then
+        warn("[Ore Tracker] No teleportable part found.")
+        return
+    end
+
+    local character = player.Character
+    if not character then
+        return
+    end
+
+    local root = character:FindFirstChild("HumanoidRootPart")
     if not root then
         return
     end
 
-    local targetPosition
+    root.CFrame = part.CFrame * CFrame.new(0, 4, 0)
+end
 
-    if instance:IsA("BasePart") then
-        targetPosition = instance.Position
-    elseif instance:IsA("Model") then
-        targetPosition = instance:GetPivot().Position
-    else
-        local part = instance:FindFirstChildWhichIsA("BasePart", true)
+-- ROW CREATION
 
-        if part then
-            targetPosition = part.Position
+local function createOreRow(instance, data)
+    local row = create("Frame", {
+        Name = "OreRow",
+        Size = UDim2.new(1, 0, 0, 53),
+        BackgroundColor3 = Color3.fromRGB(34, 34, 45),
+        BorderSizePixel = 0
+    }, oreScroll)
+
+    addCorner(row, 6)
+
+    local nameLabel = create("TextLabel", {
+        Size = UDim2.new(1, -112, 0, 22),
+        Position = UDim2.fromOffset(10, 5),
+        BackgroundTransparency = 1,
+        Text = data.name,
+        TextColor3 = Color3.fromRGB(240, 240, 248),
+        TextSize = 12,
+        Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, row)
+
+    create("TextLabel", {
+        Size = UDim2.new(1, -112, 0, 17),
+        Position = UDim2.fromOffset(10, 27),
+        BackgroundTransparency = 1,
+        Text = data.mine .. "  •  " .. data.location,
+        TextColor3 = Color3.fromRGB(150, 150, 170),
+        TextSize = 10,
+        Font = Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, row)
+
+    local teleportButton = create("TextButton", {
+        Size = UDim2.fromOffset(85, 30),
+        Position = UDim2.new(1, -95, 0.5, -15),
+        BackgroundColor3 = Color3.fromRGB(83, 65, 135),
+        Text = "TELEPORT",
+        TextColor3 = Color3.fromRGB(255, 255, 255),
+        TextSize = 9,
+        Font = Enum.Font.GothamBold,
+        BorderSizePixel = 0
+    }, row)
+
+    addCorner(teleportButton, 5)
+
+    teleportButton.MouseButton1Click:Connect(function()
+        teleportToOre(instance)
+    end)
+
+    rows[instance] = {
+        frame = row,
+        nameLabel = nameLabel
+    }
+end
+
+-- FILTER SELECTION
+
+local function toggleFilter(oreName)
+    selected[oreName] = not selected[oreName]
+
+    if not selected[oreName] then
+        selected[oreName] = nil
+    end
+
+    updateFilterButtons()
+    queueSort()
+end
+
+for index, oreName in ipairs(ORE_TYPES) do
+    local button = create("TextButton", {
+        Name = "Filter_" .. oreName,
+        LayoutOrder = index,
+        BackgroundColor3 = Color3.fromRGB(42, 42, 54),
+        Text = oreName,
+        TextColor3 = Color3.fromRGB(190, 190, 205),
+        TextSize = 9,
+        Font = Enum.Font.GothamMedium,
+        BorderSizePixel = 0
+    }, filterScroll)
+
+    addCorner(button, 4)
+
+    filterButtons[oreName] = button
+
+    button.MouseButton1Click:Connect(function()
+        toggleFilter(oreName)
+    end)
+end
+
+-- ORE TRACKING
+
+local function removeOre(instance)
+    if not ores[instance] then
+        return
+    end
+
+    ores[instance] = nil
+
+    local row = rows[instance]
+    if row then
+        row.frame:Destroy()
+        rows[instance] = nil
+    end
+
+    queueSort()
+end
+
+local function addOre(instance, mine, folder, notify)
+    if not instance or not instance:IsA("Instance") then
+        return
+    end
+
+    if ores[instance] then
+        return
+    end
+
+    local oreName, location = parseOre(instance.Name, mine)
+
+    if not oreName then
+        return
+    end
+
+    local data = {
+        name = oreName,
+        location = location,
+        mine = mine,
+        folder = folder
+    }
+
+    ores[instance] = data
+
+    createOreRow(instance, data)
+    queueSort()
+
+    if notify and selected[oreName] then
+        showNotification(oreName, mine, location)
+    end
+end
+
+-- FOLDER MANAGEMENT
+
+local function disconnectFolder(folder)
+    local connectionData = attachedFolders[folder]
+
+    if connectionData then
+        for _, connection in ipairs(connectionData.connections) do
+            connection:Disconnect()
+        end
+
+        attachedFolders[folder] = nil
+    end
+
+    for instance, data in pairs(ores) do
+        if data.folder == folder then
+            removeOre(instance)
+        end
+    end
+end
+
+local function attachFolder(folder, mine)
+    if attachedFolders[folder] then
+        return
+    end
+
+    local connections = {}
+
+    attachedFolders[folder] = {
+        mine = mine,
+        connections = connections
+    }
+
+    -- Initial scan. Existing ores do not trigger spawn notifications.
+
+    for _, instance in ipairs(folder:GetDescendants()) do
+        addOre(instance, mine, folder, false)
+    end
+
+    -- New ores.
+
+    table.insert(connections, folder.DescendantAdded:Connect(function(instance)
+        addOre(instance, mine, folder, true)
+    end))
+
+    -- Removed ores. Removal is not treated as confirmation that an ore
+    -- was mined; it may have been unloaded or removed by the game.
+
+    table.insert(connections, folder.DescendantRemoving:Connect(function(instance)
+        task.defer(function()
+            if not instance:IsDescendantOf(folder) then
+                removeOre(instance)
+            end
+        end)
+    end))
+
+    -- Folder replacement/removal.
+
+    table.insert(connections, folder.AncestryChanged:Connect(function()
+        if not folder:IsDescendantOf(workspace) then
+            disconnectFolder(folder)
+        end
+    end))
+end
+
+local function resolvePath(path)
+    local current = workspace
+
+    for _, name in ipairs(path) do
+        current = current:FindFirstChild(name)
+
+        if not current then
+            return nil
         end
     end
 
-    if targetPosition then
-        root.CFrame = CFrame.new(targetPosition + Vector3.new(0, 5, 0))
-    end
+    return current
 end
 
---// GUI
+-- RECONNECT / DISCOVER FOLDERS
 
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "OreTracker"
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+task.spawn(function()
+    while gui.Parent do
+        for _, mineData in ipairs(MINE_PATHS) do
+            local folder = resolvePath(mineData.path)
 
-pcall(function()
-    screenGui.Parent = game:GetService("CoreGui")
+            if folder then
+                attachFolder(folder, mineData.name)
+            end
+        end
+
+        task.wait(1)
+    end
 end)
 
-if not screenGui.Parent then
-    screenGui.Parent = player:WaitForChild("PlayerGui")
-end
+-- CLEANUP CHECK
 
-local main = Instance.new("Frame")
-main.Name = "Main"
-main.Size = UDim2.fromOffset(410, 490)
-main.Position = UDim2.new(0, 25, 0.5, -245)
-main.BackgroundColor3 = Color3.fromRGB(19, 19, 25)
-main.BorderSizePixel = 0
-main.Parent = screenGui
+task.spawn(function()
+    while gui.Parent do
+        for instance, data in pairs(ores) do
+            if not instance:IsDescendantOf(workspace)
+                or not data.folder
+                or not instance:IsDescendantOf(data.folder) then
 
-local mainCorner = Instance.new("UICorner")
-mainCorner.CornerRadius = UDim.new(0, 9)
-mainCorner.Parent = main
+                removeOre(instance)
+            end
+        end
 
-local mainStroke = Instance.new("UIStroke")
-mainStroke.Color = Color3.fromRGB(65, 65, 82)
-mainStroke.Thickness = 1
-mainStroke.Parent = main
+        task.wait(2)
+    end
+end)
 
---// Header
-
-local header = Instance.new("Frame")
-header.Size = UDim2.new(1, 0, 0, 43)
-header.BackgroundColor3 = Color3.fromRGB(27, 27, 36)
-header.BorderSizePixel = 0
-header.Parent = main
-
-local headerCorner = Instance.new("UICorner")
-headerCorner.CornerRadius = UDim.new(0, 9)
-headerCorner.Parent = header
-
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -130, 1, 0)
-title.Position = UDim2.fromOffset(14, 0)
-title.BackgroundTransparency = 1
-title.Text = "Ores"
-title.TextColor3 = Color3.fromRGB(245, 245, 255)
-title.TextSize = 17
-title.Font = Enum.Font.GothamBold
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = header
-
---// Rejoin button
-
-local rejoinButton = Instance.new("TextButton")
-rejoinButton.Size = UDim2.fromOffset(78, 27)
-rejoinButton.Position = UDim2.new(1, -91, 0, 8)
-rejoinButton.BackgroundColor3 = Color3.fromRGB(72, 65, 145)
-rejoinButton.Text = "REJOIN"
-rejoinButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-rejoinButton.TextSize = 11
-rejoinButton.Font = Enum.Font.GothamBold
-rejoinButton.BorderSizePixel = 0
-rejoinButton.Parent = header
-
-local rejoinCorner = Instance.new("UICorner")
-rejoinCorner.CornerRadius = UDim.new(0, 5)
-rejoinCorner.Parent = rejoinButton
-
---// Automatic rejoin loader
+-- REJOIN + AUTO EXECUTION
 
 local function getQueueFunction()
     if type(queue_on_teleport) == "function" then
@@ -275,6 +788,7 @@ rejoinButton.MouseButton1Click:Connect(function()
     if not queued then
         rejoinInProgress = false
         rejoinButton.Text = "RETRY"
+
         warn("[Ore Tracker] Queue failed: " .. tostring(queueError))
         return
     end
@@ -288,11 +802,10 @@ rejoinButton.MouseButton1Click:Connect(function()
     if not success then
         rejoinInProgress = false
         rejoinButton.Text = "RETRY"
+
         warn("[Ore Tracker] Teleport failed: " .. tostring(err))
     end
 end)
-
---// Restore button if Roblox reports teleport failure
 
 TeleportService.TeleportInitFailed:Connect(function(teleportPlayer)
     if teleportPlayer == player then
@@ -304,454 +817,22 @@ TeleportService.TeleportInitFailed:Connect(function(teleportPlayer)
     end
 end)
 
---// Notification
+-- RIGHT SHIFT TOGGLE
+-- No mouse movement, dragging, or global mouse input listeners.
 
-local notification = Instance.new("TextLabel")
-notification.Size = UDim2.new(1, -24, 0, 35)
-notification.Position = UDim2.fromOffset(12, 51)
-notification.BackgroundColor3 = Color3.fromRGB(45, 42, 72)
-notification.TextColor3 = Color3.fromRGB(255, 255, 255)
-notification.TextSize = 12
-notification.Font = Enum.Font.GothamSemibold
-notification.Text = ""
-notification.Visible = false
-notification.BorderSizePixel = 0
-notification.ZIndex = 5
-notification.Parent = main
-
-local notificationCorner = Instance.new("UICorner")
-notificationCorner.CornerRadius = UDim.new(0, 6)
-notificationCorner.Parent = notification
-
-local notificationSound = Instance.new("Sound")
-notificationSound.Name = "OreNotificationSound"
-notificationSound.SoundId = "rbxassetid://9118823101"
-notificationSound.Volume = 0.6
-notificationSound.Parent = SoundService
-
-local function notify(oreName, mine, location)
-    notificationId += 1
-    local currentId = notificationId
-
-    notification.Text = "NEW ORE: " .. oreName .. "  |  " .. mine
-    notification.Visible = true
-
-    task.spawn(function()
-        pcall(function()
-            notificationSound:Play()
-        end)
-    end)
-
-    task.delay(5, function()
-        if notificationId == currentId and notification.Parent then
-            notification.Visible = false
-        end
-    end)
-end
-
---// Filters
-
-local filterTitle = Instance.new("TextLabel")
-filterTitle.Size = UDim2.new(1, -24, 0, 20)
-filterTitle.Position = UDim2.fromOffset(12, 95)
-filterTitle.BackgroundTransparency = 1
-filterTitle.Text = "ORE PRIORITY FILTERS"
-filterTitle.TextColor3 = Color3.fromRGB(165, 165, 185)
-filterTitle.TextSize = 10
-filterTitle.Font = Enum.Font.GothamBold
-filterTitle.TextXAlignment = Enum.TextXAlignment.Left
-filterTitle.Parent = main
-
-local filterContainer = Instance.new("Frame")
-filterContainer.Size = UDim2.new(1, -24, 0, 112)
-filterContainer.Position = UDim2.fromOffset(12, 119)
-filterContainer.BackgroundTransparency = 1
-filterContainer.Parent = main
-
-local filterGrid = Instance.new("UIGridLayout")
-filterGrid.CellSize = UDim2.fromOffset(92, 25)
-filterGrid.CellPadding = UDim2.fromOffset(5, 5)
-filterGrid.SortOrder = Enum.SortOrder.LayoutOrder
-filterGrid.Parent = filterContainer
-
-local filterButtons = {}
-
---// Ore list
-
-local count = Instance.new("TextLabel")
-count.Size = UDim2.new(1, -24, 0, 22)
-count.Position = UDim2.fromOffset(12, 239)
-count.BackgroundTransparency = 1
-count.Text = "DETECTED ORES (0)"
-count.TextColor3 = Color3.fromRGB(165, 165, 185)
-count.TextSize = 10
-count.Font = Enum.Font.GothamBold
-count.TextXAlignment = Enum.TextXAlignment.Left
-count.Parent = main
-
-local list = Instance.new("ScrollingFrame")
-list.Name = "OreList"
-list.Size = UDim2.new(1, -24, 1, -276)
-list.Position = UDim2.fromOffset(12, 265)
-list.BackgroundColor3 = Color3.fromRGB(14, 14, 19)
-list.BorderSizePixel = 0
-list.ScrollBarThickness = 4
-list.ScrollBarImageColor3 = Color3.fromRGB(100, 90, 160)
-list.CanvasSize = UDim2.new(0, 0, 0, 0)
-list.AutomaticCanvasSize = Enum.AutomaticSize.Y
-list.Parent = main
-
-local listCorner = Instance.new("UICorner")
-listCorner.CornerRadius = UDim.new(0, 6)
-listCorner.Parent = list
-
-local listPadding = Instance.new("UIPadding")
-listPadding.PaddingTop = UDim.new(0, 6)
-listPadding.PaddingBottom = UDim.new(0, 6)
-listPadding.PaddingLeft = UDim.new(0, 6)
-listPadding.PaddingRight = UDim.new(0, 6)
-listPadding.Parent = list
-
-local listLayout = Instance.new("UIListLayout")
-listLayout.Padding = UDim.new(0, 5)
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-listLayout.Parent = list
-
---// Filter button appearance
-
-local function updateFilterButton(oreName)
-    local button = filterButtons[oreName]
-
-    if not button then
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then
         return
     end
 
-    if selected[oreName] then
-        button.BackgroundColor3 = Color3.fromRGB(87, 72, 155)
-        button.TextColor3 = Color3.fromRGB(255, 255, 255)
-    else
-        button.BackgroundColor3 = Color3.fromRGB(37, 37, 48)
-        button.TextColor3 = Color3.fromRGB(185, 185, 200)
-    end
-end
-
---// Sorting
---// Selected ores always appear first.
-
-local function sortRows()
-    local entries = {}
-
-    for instance, data in pairs(ores) do
-        if rows[instance] and instance:IsDescendantOf(workspace) then
-            table.insert(entries, {
-                instance = instance,
-                data = data,
-                priority = selected[data.name] and 0 or 1
-            })
-        end
-    end
-
-    table.sort(entries, function(a, b)
-        if a.priority ~= b.priority then
-            return a.priority < b.priority
-        end
-
-        if a.data.name ~= b.data.name then
-            return a.data.name < b.data.name
-        end
-
-        if a.data.mine ~= b.data.mine then
-            return a.data.mine < b.data.mine
-        end
-
-        return a.data.location < b.data.location
-    end)
-
-    for index, entry in ipairs(entries) do
-        local row = rows[entry.instance]
-
-        if row then
-            row.frame.LayoutOrder = index
-        end
-    end
-
-    count.Text = "DETECTED ORES (" .. #entries .. ")"
-end
-
---// Batch sorting for rapid spawn events
-
-local function queueSort()
-    if sortQueued then
-        return
-    end
-
-    sortQueued = true
-
-    task.defer(function()
-        sortQueued = false
-        sortRows()
-    end)
-end
-
---// Create ore row
-
-local function createRow(instance, data)
-    local row = Instance.new("Frame")
-    row.Name = "OreRow"
-    row.Size = UDim2.new(1, -4, 0, 48)
-    row.BackgroundColor3 = Color3.fromRGB(29, 29, 38)
-    row.BorderSizePixel = 0
-    row.Parent = list
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 5)
-    corner.Parent = row
-
-    local nameLabel = Instance.new("TextLabel")
-    nameLabel.Size = UDim2.new(1, -105, 0, 20)
-    nameLabel.Position = UDim2.fromOffset(9, 5)
-    nameLabel.BackgroundTransparency = 1
-    nameLabel.Text = data.name
-    nameLabel.TextColor3 = Color3.fromRGB(245, 245, 255)
-    nameLabel.TextSize = 12
-    nameLabel.Font = Enum.Font.GothamBold
-    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
-    nameLabel.Parent = row
-
-    local locationLabel = Instance.new("TextLabel")
-    locationLabel.Size = UDim2.new(1, -105, 0, 15)
-    locationLabel.Position = UDim2.fromOffset(9, 25)
-    locationLabel.BackgroundTransparency = 1
-    locationLabel.Text = data.mine .. "  •  " .. data.location
-    locationLabel.TextColor3 = Color3.fromRGB(145, 145, 165)
-    locationLabel.TextSize = 9
-    locationLabel.Font = Enum.Font.Gotham
-    locationLabel.TextXAlignment = Enum.TextXAlignment.Left
-    locationLabel.Parent = row
-
-    local teleportButton = Instance.new("TextButton")
-    teleportButton.Size = UDim2.fromOffset(76, 29)
-    teleportButton.Position = UDim2.new(1, -85, 0.5, -14)
-    teleportButton.BackgroundColor3 = Color3.fromRGB(72, 65, 145)
-    teleportButton.Text = "TELEPORT"
-    teleportButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-    teleportButton.TextSize = 9
-    teleportButton.Font = Enum.Font.GothamBold
-    teleportButton.BorderSizePixel = 0
-    teleportButton.Parent = row
-
-    local buttonCorner = Instance.new("UICorner")
-    buttonCorner.CornerRadius = UDim.new(0, 5)
-    buttonCorner.Parent = teleportButton
-
-    teleportButton.MouseButton1Click:Connect(function()
-        teleportToOre(instance)
-    end)
-
-    rows[instance] = {
-        frame = row,
-        nameLabel = nameLabel
-    }
-end
-
---// Register ore
-
-local function register(instance, mine, folder)
-    if ores[instance] then
-        return
-    end
-
-    local oreName, location = parseOre(instance.Name, mine)
-
-    if not oreName then
-        return
-    end
-
-    local data = {
-        name = oreName,
-        location = location,
-        mine = mine,
-        folder = folder
-    }
-
-    ores[instance] = data
-
-    createRow(instance, data)
-    queueSort()
-
-    if selected[oreName] then
-        notify(oreName, mine, location)
-    end
-end
-
---// Remove ore
-
-local function remove(instance)
-    if not ores[instance] then
-        return
-    end
-
-    ores[instance] = nil
-
-    local row = rows[instance]
-
-    if row then
-        row.frame:Destroy()
-        rows[instance] = nil
-    end
-
-    queueSort()
-end
-
---// Create filters
-
-for index, oreName in ipairs(ORE_TYPES) do
-    local button = Instance.new("TextButton")
-    button.Name = oreName:gsub("%s+", "")
-    button.LayoutOrder = index
-    button.BackgroundColor3 = Color3.fromRGB(37, 37, 48)
-    button.Text = oreName
-    button.TextColor3 = Color3.fromRGB(185, 185, 200)
-    button.TextSize = 9
-    button.Font = Enum.Font.GothamSemibold
-    button.BorderSizePixel = 0
-    button.Parent = filterContainer
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 4)
-    corner.Parent = button
-
-    filterButtons[oreName] = button
-
-    button.MouseButton1Click:Connect(function()
-        selected[oreName] = not selected[oreName]
-
-        updateFilterButton(oreName)
-        queueSort()
-    end)
-end
-
---// Folder discovery
-
-local function getPath(path)
-    local current = workspace
-
-    for _, childName in ipairs(path) do
-        current = current:FindFirstChild(childName)
-
-        if not current then
-            return nil
-        end
-    end
-
-    return current
-end
-
---// Disconnect old folder
-
-local function disconnectFolder(folder)
-    local connections = folderConnections[folder]
-
-    if connections then
-        for _, connection in ipairs(connections) do
-            connection:Disconnect()
-        end
-    end
-
-    folderConnections[folder] = nil
-    knownFolders[folder] = nil
-
-    for instance, data in pairs(ores) do
-        if data.folder == folder then
-            remove(instance)
-        end
-    end
-end
-
---// Attach to ore folder
-
-local function attach(folder, mine)
-    if not folder or knownFolders[folder] then
-        return
-    end
-
-    if folderByMine[mine] and folderByMine[mine] ~= folder then
-        disconnectFolder(folderByMine[mine])
-    end
-
-    folderByMine[mine] = folder
-    knownFolders[folder] = true
-
-    local connections = {}
-    folderConnections[folder] = connections
-
-    -- Existing ores
-    for _, instance in ipairs(folder:GetDescendants()) do
-        register(instance, mine, folder)
-    end
-
-    -- Newly spawned ores
-    table.insert(connections, folder.DescendantAdded:Connect(function(instance)
-        register(instance, mine, folder)
-    end))
-
-    -- Removed ores
-    table.insert(connections, folder.DescendantRemoving:Connect(function(instance)
-        remove(instance)
-    end))
-
-    -- Folder replacement
-    table.insert(connections, folder.AncestryChanged:Connect(function()
-        if not folder:IsDescendantOf(workspace) then
-            disconnectFolder(folder)
-
-            if folderByMine[mine] == folder then
-                folderByMine[mine] = nil
-            end
-        end
-    end))
-end
-
---// Discover both folders continuously
-
-task.spawn(function()
-    while screenGui.Parent do
-        for _, mineInfo in ipairs(MINE_PATHS) do
-            local folder = getPath(mineInfo.path)
-
-            if folder and folder:IsA("Folder") then
-                if folderByMine[mineInfo.name] ~= folder then
-                    attach(folder, mineInfo.name)
-                end
-            end
-        end
-
-        task.wait(1)
-    end
-end)
-
---// Right Shift toggles interface
---// No mouse movement listeners or dragging.
-
-UserInputService.InputBegan:Connect(function(input)
     if input.KeyCode == Enum.KeyCode.RightShift then
-        screenGui.Enabled = not screenGui.Enabled
+        main.Visible = not main.Visible
     end
 end)
 
---// Cleanup stale instances
+-- STARTUP
 
-task.spawn(function()
-    while screenGui.Parent do
-        for instance in pairs(ores) do
-            if not instance:IsDescendantOf(workspace) then
-                remove(instance)
-            end
-        end
+updateFilterButtons()
+queueSort()
 
-        task.wait(2)
-    end
-end)
-
-print("[Ore Tracker] Loaded successfully Use Right Shift to toggle.")
-print("[Ore Tracker] Rejoin will automatically queue this script.")
+print("[Ore Tracker] Loaded successfully Right Shift to Toggle")
