@@ -1,6 +1,8 @@
---// Ore Tracker
---// Incremental rendering | Right Shift toggle | Rejoin
---// Selected ore types are prioritised at the top of the list.
+
+--// ORE TRACKER
+--// Automatic re-execution after rejoining
+--// Right Shift = Toggle UI
+--// Vibecoded
 
 --// Services
 local Players = game:GetService("Players")
@@ -10,7 +12,13 @@ local SoundService = game:GetService("SoundService")
 
 local player = Players.LocalPlayer
 
+--// GitHub raw script URL
+--// Keep this repository public so the script can be fetched.
+
+local SCRIPT_URL = "https://raw.githubusercontent.com/loitrr/Ore-Locator-Craftwars-NewDawn/refs/heads/main/Script"
+
 --// Configuration
+
 local ORE_TYPES = {
     "Iron Ore",
     "Gold Ore",
@@ -54,6 +62,7 @@ local MINE_PATHS = {
 }
 
 --// State
+
 local ores = {}
 local rows = {}
 local selected = {}
@@ -64,9 +73,10 @@ local folderByMine = {}
 
 local sortQueued = false
 local notificationId = 0
+local rejoinInProgress = false
 
 --// Ore parser
---// Preserves the exact instance naming patterns.
+--// Exact instance naming patterns retained.
 
 local function parseOre(instanceName, mine)
     local ore, location, number
@@ -100,7 +110,7 @@ local function parseOre(instanceName, mine)
     return ore, location, spawnNumber
 end
 
---// Teleport
+--// Teleport to ore
 
 local function teleportToOre(instance)
     if not instance or not instance:IsDescendantOf(workspace) then
@@ -122,6 +132,7 @@ local function teleportToOre(instance)
         targetPosition = instance:GetPivot().Position
     else
         local part = instance:FindFirstChildWhichIsA("BasePart", true)
+
         if part then
             targetPosition = part.Position
         end
@@ -187,6 +198,8 @@ title.Font = Enum.Font.GothamBold
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = header
 
+--// Rejoin button
+
 local rejoinButton = Instance.new("TextButton")
 rejoinButton.Size = UDim2.fromOffset(78, 27)
 rejoinButton.Position = UDim2.new(1, -91, 0, 8)
@@ -202,15 +215,92 @@ local rejoinCorner = Instance.new("UICorner")
 rejoinCorner.CornerRadius = UDim.new(0, 5)
 rejoinCorner.Parent = rejoinButton
 
-rejoinButton.MouseButton1Click:Connect(function()
-    rejoinButton.Text = "JOINING..."
+--// Automatic rejoin loader
 
-    local success = pcall(function()
+local function getQueueFunction()
+    if type(queue_on_teleport) == "function" then
+        return queue_on_teleport
+    end
+
+    if type(queueonteleport) == "function" then
+        return queueonteleport
+    end
+
+    return nil
+end
+
+local function queueTracker()
+    local queueFunction = getQueueFunction()
+
+    if not queueFunction then
+        return false, "Queue-on-teleport is unsupported."
+    end
+
+    local loader = string.format([[
+        if not game:IsLoaded() then
+            game.Loaded:Wait()
+        end
+
+        local source = game:HttpGet(%q)
+        local execute, compileError = loadstring(source)
+
+        if not execute then
+            error(compileError)
+        end
+
+        execute()
+    ]], SCRIPT_URL)
+
+    local success, err = pcall(function()
+        queueFunction(loader)
+    end)
+
+    if not success then
+        return false, tostring(err)
+    end
+
+    return true
+end
+
+rejoinButton.MouseButton1Click:Connect(function()
+    if rejoinInProgress then
+        return
+    end
+
+    rejoinInProgress = true
+    rejoinButton.Text = "QUEUING..."
+
+    local queued, queueError = queueTracker()
+
+    if not queued then
+        rejoinInProgress = false
+        rejoinButton.Text = "RETRY"
+        warn("[Ore Tracker] Queue failed: " .. tostring(queueError))
+        return
+    end
+
+    rejoinButton.Text = "REJOINING..."
+
+    local success, err = pcall(function()
         TeleportService:Teleport(game.PlaceId, player)
     end)
 
     if not success then
+        rejoinInProgress = false
         rejoinButton.Text = "RETRY"
+        warn("[Ore Tracker] Teleport failed: " .. tostring(err))
+    end
+end)
+
+--// Restore button if Roblox reports teleport failure
+
+TeleportService.TeleportInitFailed:Connect(function(teleportPlayer)
+    if teleportPlayer == player then
+        rejoinInProgress = false
+
+        if rejoinButton and rejoinButton.Parent then
+            rejoinButton.Text = "RETRY"
+        end
     end
 end)
 
@@ -259,7 +349,7 @@ local function notify(oreName, mine, location)
     end)
 end
 
---// Filter section
+--// Filters
 
 local filterTitle = Instance.new("TextLabel")
 filterTitle.Size = UDim2.new(1, -24, 0, 20)
@@ -327,10 +417,11 @@ listLayout.Padding = UDim.new(0, 5)
 listLayout.SortOrder = Enum.SortOrder.LayoutOrder
 listLayout.Parent = list
 
---// UI helpers
+--// Filter button appearance
 
 local function updateFilterButton(oreName)
     local button = filterButtons[oreName]
+
     if not button then
         return
     end
@@ -345,10 +436,7 @@ local function updateFilterButton(oreName)
 end
 
 --// Sorting
---// Selected ore types receive priority 0.
---// Unselected ore types receive priority 1.
---// IMPORTANT: rows[instance] contains a table, so LayoutOrder
---// must be assigned to row.frame, not row itself.
+--// Selected ores always appear first.
 
 local function sortRows()
     local entries = {}
@@ -390,7 +478,7 @@ local function sortRows()
     count.Text = "DETECTED ORES (" .. #entries .. ")"
 end
 
---// Queue sorting to combine rapid spawn events.
+--// Batch sorting for rapid spawn events
 
 local function queueSort()
     if sortQueued then
@@ -405,7 +493,7 @@ local function queueSort()
     end)
 end
 
---// Create an individual ore row
+--// Create ore row
 
 local function createRow(instance, data)
     local row = Instance.new("Frame")
@@ -468,7 +556,7 @@ end
 
 --// Register ore
 
-local function register(instance, mine)
+local function register(instance, mine, folder)
     if ores[instance] then
         return
     end
@@ -482,7 +570,8 @@ local function register(instance, mine)
     local data = {
         name = oreName,
         location = location,
-        mine = mine
+        mine = mine,
+        folder = folder
     }
 
     ores[instance] = data
@@ -514,7 +603,7 @@ local function remove(instance)
     queueSort()
 end
 
---// Create filter buttons
+--// Create filters
 
 for index, oreName in ipairs(ORE_TYPES) do
     local button = Instance.new("TextButton")
@@ -542,7 +631,7 @@ for index, oreName in ipairs(ORE_TYPES) do
     end)
 end
 
---// Folder utilities
+--// Folder discovery
 
 local function getPath(path)
     local current = workspace
@@ -598,20 +687,12 @@ local function attach(folder, mine)
 
     -- Existing ores
     for _, instance in ipairs(folder:GetDescendants()) do
-        register(instance, mine)
-
-        if ores[instance] then
-            ores[instance].folder = folder
-        end
+        register(instance, mine, folder)
     end
 
-    -- New ores
+    -- Newly spawned ores
     table.insert(connections, folder.DescendantAdded:Connect(function(instance)
-        register(instance, mine)
-
-        if ores[instance] then
-            ores[instance].folder = folder
-        end
+        register(instance, mine, folder)
     end))
 
     -- Removed ores
@@ -619,7 +700,7 @@ local function attach(folder, mine)
         remove(instance)
     end))
 
-    -- Folder removed/replaced
+    -- Folder replacement
     table.insert(connections, folder.AncestryChanged:Connect(function()
         if not folder:IsDescendantOf(workspace) then
             disconnectFolder(folder)
@@ -631,8 +712,7 @@ local function attach(folder, mine)
     end))
 end
 
---// Discover folders continuously.
---// This also handles Normal Mines repopulating OreNodes after unloading.
+--// Discover both folders continuously
 
 task.spawn(function()
     while screenGui.Parent do
@@ -650,10 +730,10 @@ task.spawn(function()
     end
 end)
 
---// Right Shift toggles the interface.
---// No dragging or global mouse movement listeners.
+--// Right Shift toggles interface
+--// No mouse movement listeners or dragging.
 
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
+UserInputService.InputBegan:Connect(function(input)
     if input.KeyCode == Enum.KeyCode.RightShift then
         screenGui.Enabled = not screenGui.Enabled
     end
@@ -673,4 +753,5 @@ task.spawn(function()
     end
 end)
 
-print("[Ore Locator] Loaded successfully Right Shift Toggle.")
+print("[Ore Tracker] Loaded successfully Use Right Shift to toggle.")
+print("[Ore Tracker] Rejoin will automatically queue this script.")
